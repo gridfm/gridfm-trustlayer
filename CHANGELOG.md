@@ -5,9 +5,11 @@ All notable changes to this project are documented here. The format follows
 [semantic versioning](https://semver.org/). Before 1.0, minor versions may
 include breaking changes; they are listed under **Changed**.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-09
 
 A second kernel shape and the cross-validated choice of `k_nn`. Existing results do not change: Gaussian bounds, diagnostics, artifacts and the choice of `n_eff_target: auto` are identical to 0.2.0; the tuning reports gain three columns at the end.
+
+Upgrading from 0.2.0: nothing to change. 0.3.0 loads the artifacts of 0.2.0, and 0.2.0 loads those of 0.3.0, but applies every kernel artifact with Gaussian weights: apply an artifact fitted with `kernel_shape: box` with 0.3.0 or later.
 
 ### Added
 - **`kernel_shape: box`** (`--kernel-shape`, `KernelIntervalCalibrator.fit(kernel_shape=...)`): equal weights for the `k_nn` nearest calibration scenarios of the stratum, ties included, and none for the others, instead of Gaussian weights. It requires `bandwidth: knn`; its `n_eff` is the number of neighbours. The box gives each neighbour the weight of the test scenario itself, while the Gaussian weighs the test scenario more than any of them, so at the same effective sample size their coverage can differ, depending on the data. Neither has a finite-sample guarantee: compare them with `k_nn: auto` below. A box over a whole stratum gives exactly the `element` bounds. The shape is stored in the artifact; artifacts without it load as Gaussian.
@@ -176,6 +178,7 @@ First public release.
 - `tuning.n_eff_range` without a whole number in it (e.g. `[1.5, 1.7]`) gave a candidate outside the range; it is now rejected.
 - `pred_bins` errors named `system_load_bin`.
 
+[0.3.0]: https://github.com/gridfm/gridfm-trustlayer/releases/tag/v0.3.0
 [0.2.0]: https://github.com/gridfm/gridfm-trustlayer/releases/tag/v0.2.0
 [0.1.1]: https://github.com/gridfm/gridfm-trustlayer/releases/tag/v0.1.1
 [0.1.0]: https://github.com/gridfm/gridfm-trustlayer/releases/tag/v0.1.0
