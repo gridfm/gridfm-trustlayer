@@ -1,0 +1,93 @@
+# Kernel-weighted CP with k_nn and the kernel shape chosen by cross-validation
+#
+# The k-nearest-neighbour bandwidth (bandwidth: knn), with `compute` choosing
+# k_nn and the kernel shape from the calibration data alone: K-fold
+# cross-validation, keeping scenarios that share a load profile in the same fold.
+# The Gaussian kernel weighs the test scenario itself more than any calibration
+# scenario; the box gives each of the k_nn nearest the same weight as the test
+# scenario, and the others none. Their coverage can differ at the same k_nn, so
+# both are compared. Coverage first, then the narrowest intervals; if no
+# candidate meets the coverage target, the kernel becomes a box over the largest
+# stratum (equivalent to element). The test set is never used for the choice.
+#
+# Run:
+#   gridfm_trustlayer compute   --config examples/config/kernel_knn_tuned_pf.yaml
+#   gridfm_trustlayer calibrate --config examples/config/kernel_knn_tuned_pf.yaml
+#   gridfm_trustlayer screen    --config examples/config/kernel_knn_tuned_pf.yaml
+#
+# `compute` also writes trustlayer_outputs/kernel/knn_tuned_pf_kernel_tuning.csv
+# (one row per candidate) and ..._kernel_tuning_details.csv (every coverage check).
+#
+# Replace every `path/to/...` with your own artifacts before running.
+
+version: 1
+
+task_name: PowerFlow
+cp_type: kernel
+strat: n_outages
+alpha: 0.1
+
+embedding_pooling: mean
+distance: euclidean
+bandwidth: knn
+k_nn: auto
+kernel_shape: gaussian           # kept when kernel_shapes is not given
+n_eff_min: 20
+# Optional except kernel_shapes; the others are the defaults. With the box shape,
+# every k_grid value must be >= n_eff_min.
+tuning:
+  folds: 5                       # cross-validation folds within the calibration set
+  search: grid                   # grid: every combination; random: `budget` draws
+  k_grid: [50, 100, 200, 400, 800, 1600]   # candidate k_nn values (grid search)
+  kernel_shapes: [gaussian, box] # also choose the kernel shape
+  # distances: [euclidean, cosine]   # also choose the distance
+  # budget: 10                       # random search: number of settings to evaluate
+  # k_range: [50, 1600]              # random search: k_nn drawn log-uniformly
+  group_by: auto                 # keep scenarios of one load profile in one fold
+  seed: 0                        # fold assignment seed
+  coverage_tolerance: auto       # allowed shortfall below 1 - alpha (auto: 2 standard errors)
+
+variables:
+  - Vm
+  - Va
+  - line_loading
+
+screen_bounds:
+  Vm:
+    lower: 0.95
+    upper: 1.05
+  line_loading:
+    upper: 1.0
+
+# Two separately generated datasets: `compute` fits the layer on the
+# calibration set, `calibrate` and `screen` apply and evaluate it on the test set.
+# They must be different data (e.g. datakit runs with different seeds).
+# Embeddings are required for cp_type: kernel; produce them with
+#   gridfm_graphkit predict --get_embeddings
+inputs:
+  calibration:  # read by `compute`
+    predictions: path/to/calibration/predictions.parquet
+    embeddings: path/to/calibration/bus_embeddings.parquet
+    pf_node: path/to/calibration/raw/bus_data.parquet
+    pf_edge: path/to/calibration/raw/branch_data.parquet
+  test:  # read by `calibrate` and `screen`
+    predictions: path/to/test/predictions.parquet
+    embeddings: path/to/test/bus_embeddings.parquet
+    pf_node: path/to/test/raw/bus_data.parquet
+    pf_edge: path/to/test/raw/branch_data.parquet
+
+outputs:
+  artifact: trustlayer_outputs/kernel/knn_tuned_pf.trustlayer
+  # Each example has its own report folder, so that runs do not mix their reports.
+  coverage_dir: trustlayer_outputs/kernel/knn_tuned_pf_coverage
+  calibrated_predictions_volt: trustlayer_outputs/kernel/knn_tuned_pf_vm_va_with_intervals.parquet
+  calibrated_predictions_line: trustlayer_outputs/kernel/knn_tuned_pf_line_loading_with_intervals.parquet
+  screen_dir: trustlayer_outputs/kernel/knn_tuned_pf_screen
+
+# `screen` defaults to the shared `variables` list, but Va has no natural
+# operating bound. Restrict screening to the variables that do.
+commands:
+  screen:
+    variables:
+      - Vm
+      - line_loading

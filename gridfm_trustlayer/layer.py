@@ -2,8 +2,8 @@
 
 The calibrators work on one `ChannelSet` each, i.e. one kind of element: bus
 voltages and line loadings need two. `TrustLayer` fits one per set with the
-same settings (and, for the kernel method, chooses `n_eff_target` for all of
-them at once), sends new data to the calibrator of its variables, and saves
+same settings (and, for the kernel method, can choose `n_eff_target` or `k_nn`
+for all of them at once), sends new data to the calibrator of its variables, and saves
 them in one `.trustlayer` file together with the definitions of the strata
 (`OutageStrata`, `LoadBins`), so that new scenarios can be stratified the same
 way after loading.
@@ -27,7 +27,12 @@ from gridfm_trustlayer.conformal.calibrator import (
 )
 from gridfm_trustlayer.conformal.inputs import check_inputs
 from gridfm_trustlayer.conformal.kernel import (
+    BANDWIDTH_KNN,
+    BANDWIDTH_N_EFF,
+    DEFAULT_BANDWIDTH,
     DEFAULT_DISTANCE,
+    DEFAULT_K_NN,
+    DEFAULT_KERNEL_SHAPE,
     DEFAULT_N_EFF_MIN,
     KernelIntervalCalibrator,
     _predict_jointly,
@@ -36,7 +41,7 @@ from gridfm_trustlayer.conformal.kernel import (
 from gridfm_trustlayer.conformal.tuning import (
     BandwidthTuningResult,
     TuningOptions,
-    _tune_n_eff_targets,
+    _tune_kernel_settings,
     _warn_fallback,
 )
 from gridfm_trustlayer.io.artifact import _read_artifact, _write_artifact
@@ -66,8 +71,8 @@ class TrustLayer:
             (e.g. `{"n_outages": OutageStrata}`), saved with the layer: compute
             the strata of new scenarios with them.
         tuning: Per calibrator, the cross-validated choice of `n_eff_target`
-            when fitted with `n_eff_target="auto"` (a summary is also saved in
-            each kernel calibrator's `tuning`).
+            or `k_nn` when fitted with `n_eff_target="auto"` or `k_nn="auto"`
+            (a summary is also saved in each kernel calibrator's `tuning`).
     """
 
     calibrators: dict[str, Calibrator]
@@ -89,6 +94,9 @@ class TrustLayer:
         groups: np.ndarray | pd.Series | None = None,
         distance: str = DEFAULT_DISTANCE,
         n_eff_min: float = DEFAULT_N_EFF_MIN,
+        bandwidth: str = DEFAULT_BANDWIDTH,
+        k_nn: int | str = DEFAULT_K_NN,
+        kernel_shape: str = DEFAULT_KERNEL_SHAPE,
         sparse_strata: str = DEFAULT_SPARSE_STRATA,
         n_jobs: int | None = None,
     ) -> TrustLayer:
@@ -114,11 +122,11 @@ class TrustLayer:
                 `strat="system_load_bin"`, a `LoadBins` under that name is
                 required (its edges are stored in the calibrators, as the
                 command-line tool does).
-            n_eff_target: Kernel only: the effective number of calibration
-                scenarios per bound (600 when not given), or `"auto"` to choose
-                it by cross-validation on the calibration set, for all sets at
-                once (`tune_n_eff_targets`, which also chooses among
-                `tuning_options.distances` when given).
+            n_eff_target: Kernel with `bandwidth="n_eff"`: the effective number
+                of calibration scenarios per bound (600 when not given), or
+                `"auto"` to choose it by cross-validation on the calibration
+                set, for all sets at once (`tune_kernel_settings`, which also
+                chooses among `tuning_options.distances` when given).
             tuning_options: Options of the cross-validation (`"auto"` only).
             groups: For `"auto"`: a group per calibration scenario (e.g. its
                 load scenario) to keep related scenarios in the same fold, as
@@ -126,6 +134,16 @@ class TrustLayer:
             distance: Kernel only: `"euclidean"` or `"cosine"`.
             n_eff_min: Kernel only: below this effective sample size a scenario
                 falls back to the stratum quantiles.
+            bandwidth: Kernel only: `"n_eff"` (default; solve for
+                `n_eff_target`) or `"knn"` (the distance to the `k_nn`-th
+                nearest calibration scenario).
+            k_nn: Kernel with `bandwidth="knn"`: the number of neighbours that
+                sets the bandwidth (20 by default), or `"auto"` to choose it
+                by cross-validation, like `n_eff_target="auto"` (also among
+                `tuning_options.kernel_shapes` when given).
+            kernel_shape: Kernel only: `"gaussian"` (default) or `"box"` (the
+                `k_nn` nearest calibration scenarios with weight 1, the others
+                0; needs `bandwidth="knn"`).
             sparse_strata: `"pooled"` (default) or `"infinite"`: the bounds of
                 an element in a stratum with too few calibration samples.
             n_jobs: Kernel only: threads of the tuning (every CPU by default).
@@ -138,8 +156,8 @@ class TrustLayer:
                 a variable is in two sets, or an option is invalid.
 
         Warns:
-            KernelFallbackWarning: When the chosen `n_eff_target` makes most
-                held-out scenarios fall back to the stratum quantiles.
+            KernelFallbackWarning: When the chosen `n_eff_target` or `k_nn`
+                makes most held-out scenarios fall back to the stratum quantiles.
         """
 
         if method not in METHODS:
@@ -152,11 +170,24 @@ class TrustLayer:
         kernel = method == "kernel"
         if not kernel and (n_eff_target is not None or tuning_options is not None):
             raise ValueError("n_eff_target and tuning_options need method='kernel'.")
-        auto = n_eff_target == "auto"
-        if isinstance(n_eff_target, str) and not auto:
+        if not kernel and k_nn == "auto":
+            raise ValueError("k_nn='auto' needs method='kernel'.")
+        if isinstance(n_eff_target, str) and n_eff_target != "auto":
             raise ValueError(
                 f"n_eff_target must be a number or 'auto'; got {n_eff_target!r}."
             )
+        if isinstance(k_nn, str) and k_nn != "auto":
+            raise ValueError(f"k_nn must be an integer or 'auto'; got {k_nn!r}.")
+        if n_eff_target == "auto" and k_nn == "auto":
+            raise ValueError(
+                "n_eff_target='auto' and k_nn='auto' cannot both be set: the first "
+                "tunes bandwidth='n_eff', the second bandwidth='knn'."
+            )
+        if n_eff_target == "auto" and bandwidth != BANDWIDTH_N_EFF:
+            raise ValueError("n_eff_target='auto' needs bandwidth='n_eff'.")
+        if k_nn == "auto" and bandwidth != BANDWIDTH_KNN:
+            raise ValueError("k_nn='auto' needs bandwidth='knn'.")
+        auto = "auto" in (n_eff_target, k_nn)
         definitions = dict(strata or {})
         for name, definition in definitions.items():
             if not isinstance(definition, (OutageStrata, LoadBins)):
@@ -186,12 +217,14 @@ class TrustLayer:
         tuning: dict[str, BandwidthTuningResult] = {}
         if auto:
             first = next(iter(pairs.values()))[0]
-            tuning = _tune_n_eff_targets(
+            tuning = _tune_kernel_settings(
                 {
                     key: (prediction_set, truth, tuple(prediction_set.channels))
                     for key, (prediction_set, truth) in pairs.items()
                 },
                 alpha=alpha,
+                bandwidth=bandwidth,
+                kernel_shape=kernel_shape,
                 strat=strat,
                 distance=distance,
                 n_eff_min=n_eff_min,
@@ -219,11 +252,18 @@ class TrustLayer:
                 )
                 continue
             assert prediction_set.scenario_embeddings is not None
-            target = None if auto else n_eff_target
+            target = None if n_eff_target == "auto" else n_eff_target
+            neighbours = DEFAULT_K_NN if k_nn == "auto" else int(k_nn)
             family_distance = distance
+            family_shape = kernel_shape
             if key in tuning:
-                target = tuning[key].selected_n_eff_target
-                family_distance = tuning[key].selected_distance
+                result = tuning[key]
+                family_distance = result.selected_distance
+                family_shape = result.selected_kernel_shape
+                if result.selected_k_nn is not None:
+                    neighbours = result.selected_k_nn
+                else:
+                    target = result.selected_n_eff_target
             calibrator = KernelIntervalCalibrator.fit(
                 prediction_set,
                 truth,
@@ -232,10 +272,13 @@ class TrustLayer:
                 strat=strat,
                 embeddings=prediction_set.scenario_embeddings,
                 n_eff_min=n_eff_min,
+                bandwidth=bandwidth,
+                k_nn=neighbours,
                 n_eff_target=None if target is None else float(target),
                 distance=family_distance,
                 system_load_bin_edges=edges,
                 sparse_strata=sparse_strata,
+                kernel_shape=family_shape,
             )
             if key in tuning:
                 calibrator.tuning = tuning[key].summary()

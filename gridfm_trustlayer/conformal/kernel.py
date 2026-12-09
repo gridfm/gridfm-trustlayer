@@ -5,7 +5,8 @@ which reduces calibration residuals to a fixed quantile table, KCP produces a
 *test-point-specific* quantile. The fitted object therefore stores the
 calibration residual bank plus scenario embeddings, and the quantile is
 estimated at application time by weighting calibration residuals with a
-Gaussian kernel over embedding distance.
+kernel over embedding distance: Gaussian (the default), or a box that gives the
+nearest calibration scenarios equal weight.
 
 Following Tibshirani et al. (2019), the weighted quantile carries a point mass
 at ``+inf`` representing the unseen test residual, so the estimator degrades to
@@ -82,6 +83,16 @@ BANDWIDTH_KNN = "knn"
 BANDWIDTH_N_EFF = "n_eff"
 SUPPORTED_BANDWIDTHS = (BANDWIDTH_KNN, BANDWIDTH_N_EFF)
 DEFAULT_BANDWIDTH = BANDWIDTH_N_EFF
+
+# Shape of the kernel weights: Gaussian, `exp(-d^2 / h^2)`, or a box, weight 1
+# within the bandwidth and 0 outside it (the k nearest calibration scenarios with
+# equal weight, ties included). The box needs `bandwidth: knn`: its effective
+# sample size is exactly its number of neighbours, so an n_eff target would be a
+# k under another name.
+KERNEL_SHAPE_GAUSSIAN = "gaussian"
+KERNEL_SHAPE_BOX = "box"
+SUPPORTED_KERNEL_SHAPES = (KERNEL_SHAPE_GAUSSIAN, KERNEL_SHAPE_BOX)
+DEFAULT_KERNEL_SHAPE = KERNEL_SHAPE_GAUSSIAN
 
 # Default target effective sample size for `bandwidth: n_eff`. It is
 # data-dependent: in a stratum with fewer calibration scenarios the weights
@@ -197,10 +208,12 @@ class _StratumBank:
 class KernelIntervalCalibrator:
     """Kernel-weighted conformal intervals (`cp_type: kernel`).
 
-    For each test scenario, calibration residuals are weighted by a Gaussian
-    kernel on the distance between scenario embeddings, within the scenario's
-    stratum, and the bound is a weighted quantile with a point mass for the
-    unseen test residual. The margin therefore adapts to each scenario.
+    For each test scenario, calibration residuals are weighted by a kernel on
+    the distance between scenario embeddings, within the scenario's stratum,
+    and the bound is a weighted quantile with a point mass for the unseen test
+    residual. The margin therefore adapts to each scenario. The kernel is
+    Gaussian by default; `kernel_shape="box"` gives the `k_nn` nearest
+    calibration scenarios weight 1, the weight of the test scenario itself.
     Coverage is checked empirically, not guaranteed in finite samples.
 
     Create it with `fit`; the artifact keeps all calibration residuals and
@@ -246,6 +259,7 @@ class KernelIntervalCalibrator:
     tuning: dict[str, Any] | None = None
     sparse_strata: str = DEFAULT_SPARSE_STRATA
     n_jobs: int | None = None
+    kernel_shape: str = DEFAULT_KERNEL_SHAPE
     _banks: dict[str, list[_StratumBank]] = field(
         default_factory=dict, repr=False, compare=False
     )
@@ -280,6 +294,7 @@ class KernelIntervalCalibrator:
         system_load_n_bins: int | None = None,
         system_load_bin_edges: np.ndarray | None = None,
         sparse_strata: str = DEFAULT_SPARSE_STRATA,
+        kernel_shape: str = DEFAULT_KERNEL_SHAPE,
     ) -> KernelIntervalCalibrator:
         """Store the calibration residuals and embeddings that `predict_intervals` weights.
 
@@ -296,7 +311,9 @@ class KernelIntervalCalibrator:
             embedding_pooling: Name of the pooling that produced `embeddings`
                 (default `"mean"`), stored so that the CLI pools test
                 embeddings the same way; the calibrator itself does not use it.
-            k_nn: Neighbour rank that sets the bandwidth, for `bandwidth="knn"`.
+            k_nn: Neighbour rank that sets the bandwidth, for `bandwidth="knn"`
+                (at most the stratum size: a larger value uses every
+                calibration scenario of the stratum).
             n_eff_min: Effective sample size below which a scenario falls back
                 to the stratum-wide quantile.
             bandwidth: `"n_eff"` (solve for `n_eff_target`) or `"knn"`.
@@ -308,6 +325,11 @@ class KernelIntervalCalibrator:
             sparse_strata: `"pooled"` (default) or `"infinite"`: the fallback
                 bound of an element in a stratum with too few calibration
                 samples, or of a stratum absent from the calibration data.
+            kernel_shape: `"gaussian"` (default), weights `exp(-d^2 / h^2)`,
+                or `"box"`, weight 1 for the calibration scenarios within the
+                bandwidth (the `k_nn` nearest, ties included) and 0 for the
+                others. `"box"` requires `bandwidth="knn"`, and then `n_eff`
+                is the number of neighbours.
 
         Returns:
             The fitted calibrator.
@@ -354,6 +376,7 @@ class KernelIntervalCalibrator:
             raise ValueError(
                 f"Unsupported bandwidth: {bandwidth!r}. Supported values: {supported}.",
             )
+        _validate_kernel_shape(kernel_shape, bandwidth, k_nn, n_eff_min)
         resolved_n_eff_target = (
             DEFAULT_N_EFF_TARGET if n_eff_target is None else float(n_eff_target)
         )
@@ -462,6 +485,7 @@ class KernelIntervalCalibrator:
             if system_load_bin_edges is None
             else np.asarray(system_load_bin_edges, dtype=FLOAT32_DTYPE),
             sparse_strata=sparse_strata,
+            kernel_shape=kernel_shape,
         )
 
     # -------------------------------------------------------------- predict
@@ -596,6 +620,7 @@ class KernelIntervalCalibrator:
             "bandwidth": self.bandwidth,
             "n_eff_target": self.n_eff_target,
             "distance": self.distance,
+            "kernel_shape": self.kernel_shape,
             "embedding_pooling": self.embedding_pooling,
             "system_load_n_bins": self.system_load_n_bins,
             "system_load_bin_edges": None
@@ -709,6 +734,10 @@ class KernelIntervalCalibrator:
             sparse_strata=validate_sparse_strata(
                 str(data.get("sparse_strata", DEFAULT_SPARSE_STRATA))
             ),
+            # Artifacts written before the box kernel existed are Gaussian.
+            kernel_shape=_artifact_kernel_shape(
+                data.get("kernel_shape", DEFAULT_KERNEL_SHAPE)
+            ),
         )
 
     @property
@@ -803,7 +832,15 @@ def _warn_if_fallback(
         setting, larger = (
             (f"n_eff_target={calibrator.n_eff_target:g}", "a larger n_eff_target")
             if calibrator.bandwidth == BANDWIDTH_N_EFF
-            else (f"k_nn={calibrator.k_nn}", "a larger k_nn")
+            else (
+                f"k_nn={calibrator.k_nn}"
+                + (
+                    f", kernel_shape={calibrator.kernel_shape!r}"
+                    if calibrator.kernel_shape != DEFAULT_KERNEL_SHAPE
+                    else ""
+                ),
+                "a larger k_nn",
+            )
         )
         level = 1.0 - calibrator.alpha / 2.0
         message += (
@@ -828,30 +865,85 @@ def _predict_targets(
     distances are computed once for all targets (cross-validated tuning).
     """
 
+    by_setting = _predict_settings(
+        calibrators, predictions, [(float(target), None) for target in targets]
+    )
+    return [
+        {setting[0]: result for setting, result in row.items()} for row in by_setting
+    ]
+
+
+KernelSetting = tuple[float, str | None]
+"""A kernel setting evaluated by `_predict_settings`: `(parameter, kernel_shape)`.
+
+The parameter is `n_eff_target` for a calibrator with `bandwidth="n_eff"` and
+`k_nn` for one with `bandwidth="knn"`; a shape of None keeps the calibrator's.
+"""
+
+
+def _predict_settings(
+    calibrators: Sequence[KernelIntervalCalibrator],
+    predictions: Sequence[PredictionSet | ChannelSet],
+    settings: Sequence[KernelSetting],
+) -> list[dict[KernelSetting, tuple[dict[str, tuple[np.ndarray, np.ndarray]], dict]]]:
+    """Intervals and diagnostics of each calibrator at several kernel settings.
+
+    The same as fitting with each setting and calling `predict_intervals`: the
+    fitted state does not depend on the bandwidth parameter or the kernel
+    shape, so the distances are computed once for all settings, and the
+    bandwidths once per parameter (cross-validated tuning).
+    """
+
     units = [
-        [_Unit.start(calibrator, prediction_set, float(target)) for target in targets]
+        [
+            _unit_at(calibrator, prediction_set, parameter, shape)
+            for parameter, shape in settings
+        ]
         for calibrator, prediction_set in zip(calibrators, predictions, strict=True)
     ]
     _run_units([unit for row in units for unit in row])
     return [
         {
-            float(target): unit.finish()[:2]
-            for target, unit in zip(targets, row, strict=True)
+            setting: unit.finish()[:2]
+            for setting, unit in zip(settings, row, strict=True)
         }
         for row in units
     ]
 
 
+def _unit_at(
+    calibrator: KernelIntervalCalibrator,
+    predictions: PredictionSet | ChannelSet,
+    parameter: float,
+    kernel_shape: str | None,
+) -> _Unit:
+    """A unit of `calibrator` with its bandwidth parameter and shape replaced."""
+
+    shape = calibrator.kernel_shape if kernel_shape is None else kernel_shape
+    if calibrator.bandwidth == BANDWIDTH_N_EFF:
+        _validate_kernel_shape(
+            shape, calibrator.bandwidth, calibrator.k_nn, calibrator.n_eff_min
+        )
+        return _Unit.start(calibrator, predictions, float(parameter), None, shape)
+    k_nn = int(parameter)
+    _validate_kernel_shape(shape, calibrator.bandwidth, k_nn, calibrator.n_eff_min)
+    return _Unit.start(calibrator, predictions, calibrator.n_eff_target, k_nn, shape)
+
+
 @dataclass
 class _Unit:
-    """One calibrator applied to one test set at one `n_eff_target`.
+    """One calibrator applied to one test set at one kernel setting.
 
-    The offsets and diagnostics are filled in place by `_run_units`.
+    The setting is the unit's own `n_eff_target`, `k_nn` and `kernel_shape`,
+    the calibrator's unless replaced (tuning). The offsets and diagnostics are
+    filled in place by `_run_units`.
     """
 
     calibrator: KernelIntervalCalibrator
     predictions: PredictionSet | ChannelSet
     n_eff_target: float
+    k_nn: int
+    kernel_shape: str
     test_embeddings: np.ndarray
     test_strata: np.ndarray
     prediction_values: dict[str, np.ndarray]
@@ -868,6 +960,8 @@ class _Unit:
         calibrator: KernelIntervalCalibrator,
         predictions: PredictionSet | ChannelSet,
         n_eff_target: float,
+        k_nn: int | None = None,
+        kernel_shape: str | None = None,
     ) -> _Unit:
         _validate_entity_alignment(calibrator.entity_ids, _get_entity_ids(predictions))
         test_embeddings = _require_scenario_embeddings(predictions)
@@ -896,6 +990,10 @@ class _Unit:
             calibrator=calibrator,
             predictions=predictions,
             n_eff_target=float(n_eff_target),
+            k_nn=calibrator.k_nn if k_nn is None else int(k_nn),
+            kernel_shape=calibrator.kernel_shape
+            if kernel_shape is None
+            else kernel_shape,
             test_embeddings=test_embeddings,
             test_strata=test_strata,
             prediction_values=prediction_values,
@@ -1091,8 +1189,9 @@ def _process_block(
         test_embeddings[block_rows], stratum.calibration, stratum.calibration_sq
     )
     n_calibration = distances.shape[1]
-    # Units with the same bandwidth rule share bandwidths and weights.
-    by_rule: dict[tuple[str, float], list[_Unit]] = {}
+    # Units with the same bandwidth rule share bandwidths; with the same kernel
+    # shape too, they share weights.
+    by_rule: dict[tuple[str, float, str], list[_Unit]] = {}
     for unit in group:
         calibrator = unit.calibrator
         if calibrator.bandwidth == BANDWIDTH_N_EFF:
@@ -1100,30 +1199,47 @@ def _process_block(
             # the solve saturates at "all calibration scenarios".
             rule = (BANDWIDTH_N_EFF, min(unit.n_eff_target, float(n_calibration)))
         else:
-            rule = (BANDWIDTH_KNN, float(min(calibrator.k_nn, n_calibration) - 1))
-        by_rule.setdefault(rule, []).append(unit)
-    for (name, parameter), units in by_rule.items():
-        solved_n_eff: np.ndarray | None = None
-        if name == BANDWIDTH_N_EFF:
-            solved, solved_n_eff = _solve_bandwidth_for_n_eff(distances, parameter)
-        else:
-            neighbor_index = int(parameter)
-            solved = np.partition(distances, neighbor_index, axis=1)[:, neighbor_index]
+            # Likewise, k is at most the stratum size: every calibration
+            # scenario of the stratum.
+            rule = (BANDWIDTH_KNN, float(min(unit.k_nn, n_calibration) - 1))
+        by_rule.setdefault((*rule, unit.kernel_shape), []).append(unit)
+    solved_by_rule: dict[tuple[str, float], tuple[np.ndarray, np.ndarray | None]] = {}
+    for (name, parameter, shape), units in by_rule.items():
+        if (name, parameter) not in solved_by_rule:
+            if name == BANDWIDTH_N_EFF:
+                solved_by_rule[(name, parameter)] = _solve_bandwidth_for_n_eff(
+                    distances, parameter
+                )
+            else:
+                neighbor_index = int(parameter)
+                solved_by_rule[(name, parameter)] = (
+                    np.partition(distances, neighbor_index, axis=1)[:, neighbor_index],
+                    None,
+                )
+        solved, solved_n_eff = solved_by_rule[(name, parameter)]
         bandwidth = np.maximum(solved, np.float32(1e-12))
-        # Unshifted: the total weight is compared with the test point's own
-        # unit weight, so its scale matters (see `_weighted_tail_offsets`).
-        weights = np.exp(-distances / bandwidth[:, None]).astype(
-            FLOAT32_DTYPE, copy=False
-        )
-        # n_eff does not depend on the scale of the weights, and is computed
-        # on shifted ones: far from every calibration scenario, the squares
-        # of these weights underflow in float32.
-        if solved_n_eff is None or not np.array_equal(bandwidth, solved):
-            solved_n_eff = _effective_sample_size_and_slope(
-                distances, bandwidth.astype(np.float64)
-            )[0]
-        n_eff = solved_n_eff.astype(FLOAT32_DTYPE, copy=False)
-        weight_sum = weights.sum(axis=1, dtype=np.float64)
+        if shape == KERNEL_SHAPE_BOX:
+            # Weight 1 within the k-th neighbour's distance (ties included),
+            # as the test scenario's own; with equal weights, n_eff is their
+            # number.
+            weights = (distances <= solved[:, None]).astype(FLOAT32_DTYPE)
+            weight_sum = weights.sum(axis=1, dtype=np.float64)
+            n_eff = weight_sum.astype(FLOAT32_DTYPE)
+        else:
+            # Unshifted: the total weight is compared with the test point's own
+            # unit weight, so its scale matters (see `_weighted_tail_offsets`).
+            weights = np.exp(-distances / bandwidth[:, None]).astype(
+                FLOAT32_DTYPE, copy=False
+            )
+            # n_eff does not depend on the scale of the weights, and is computed
+            # on shifted ones: far from every calibration scenario, the squares
+            # of these weights underflow in float32.
+            if solved_n_eff is None or not np.array_equal(bandwidth, solved):
+                solved_n_eff = _effective_sample_size_and_slope(
+                    distances, bandwidth.astype(np.float64)
+                )[0]
+            n_eff = solved_n_eff.astype(FLOAT32_DTYPE, copy=False)
+            weight_sum = weights.sum(axis=1, dtype=np.float64)
         for unit in units:
             _unit_block(
                 unit, stratum.index, block_rows, weights, weight_sum, n_eff, bandwidth
@@ -1426,6 +1542,41 @@ def _finite_embeddings(embeddings: np.ndarray, which: str) -> np.ndarray:
             f"{int(broken.sum()):,} scenario(s) (rows {np.flatnonzero(broken)[:5].tolist()})."
         )
     return embeddings
+
+
+def _validate_kernel_shape(
+    kernel_shape: str, bandwidth: str, k_nn: int, n_eff_min: float
+) -> None:
+    """Refuse an unknown shape, and a box that is not set by `k_nn` or is too small."""
+
+    if kernel_shape not in SUPPORTED_KERNEL_SHAPES:
+        supported = ", ".join(repr(name) for name in SUPPORTED_KERNEL_SHAPES)
+        raise ValueError(
+            f"Unsupported kernel_shape: {kernel_shape!r}. Supported values: {supported}.",
+        )
+    if kernel_shape != KERNEL_SHAPE_BOX:
+        return
+    if bandwidth != BANDWIDTH_KNN:
+        raise ValueError(
+            "kernel_shape 'box' requires bandwidth 'knn': the effective sample "
+            "size of a box is its number of neighbours, so set k_nn instead of "
+            "n_eff_target.",
+        )
+    if k_nn < n_eff_min:
+        raise ValueError(
+            f"k_nn ({k_nn}) is below n_eff_min ({n_eff_min:g}): with kernel_shape "
+            "'box' the effective sample size is k_nn, so every scenario would "
+            "fall back to the stratum quantile.",
+        )
+
+
+def _artifact_kernel_shape(value: object) -> str:
+    """The `kernel_shape` of an artifact, refused if this version cannot apply it."""
+
+    shape = str(value)
+    if shape not in SUPPORTED_KERNEL_SHAPES:
+        raise ValueError(f"Unsupported kernel_shape in the artifact: {shape!r}.")
+    return shape
 
 
 def _optional_float_array(value: object | None) -> np.ndarray | None:

@@ -29,6 +29,7 @@ violation) and operating scenario (secure, uncertain, insecure).
 | `kernel_knn_pf.yaml` | kernel | `n_outages` | Kernel-weighted CP with the k-nearest-neighbour bandwidth (`bandwidth: knn`). |
 | `kernel_n_eff_pf.yaml` | kernel | `n_outages` | Kernel-weighted CP with the default bandwidth (`bandwidth: n_eff`, target 600). |
 | `kernel_n_eff_tuned_pf.yaml` | kernel | `n_outages` | Same, with `n_eff_target: auto`: the target is chosen by cross-validation on the calibration set. |
+| `kernel_knn_tuned_pf.yaml` | kernel | `n_outages` | The `knn` bandwidth with `k_nn: auto`: `k_nn` and the kernel shape (Gaussian or box) are chosen by cross-validation on the calibration set. |
 | `kernel_cosine_pf.yaml` | kernel | `n_outages` | Kernel-weighted CP with `distance: cosine`. |
 | `element_n_outages_opf.yaml` | element | `n_outages` | OPF artifacts: generator predictions plus tighter near-limit screening bounds. |
 
@@ -38,7 +39,8 @@ violation) and operating scenario (secure, uncertain, insecure).
 - **N-k contingency screening** — `element_n_outages_pf.yaml`, then `kernel_n_eff_pf.yaml` to compare.
 - **Kernel calibration on a new network or embedding width** — `kernel_n_eff_pf.yaml`, since
   `n_eff_target` transfers where a fixed `k_nn` does not; `kernel_n_eff_tuned_pf.yaml` to let
-  `compute` choose the target from the calibration data.
+  `compute` choose the target from the calibration data; `kernel_knn_tuned_pf.yaml` to let it
+  choose `k_nn` and compare the Gaussian and box kernels.
 - **OPF** — `element_n_outages_opf.yaml`.
 
 ## Two conventions worth knowing

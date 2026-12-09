@@ -10,15 +10,21 @@ import yaml  # type: ignore[import-untyped]
 from gridfm_trustlayer.conformal.calibrator import validate_sparse_strata
 from gridfm_trustlayer.conformal.kernel import (
     DEFAULT_BANDWIDTH,
+    DEFAULT_KERNEL_SHAPE,
+    KERNEL_SHAPE_BOX,
     SUPPORTED_BANDWIDTHS,
     SUPPORTED_DISTANCES,
+    SUPPORTED_KERNEL_SHAPES,
 )
 from gridfm_trustlayer.conformal.tuning import TuningOptions
 from gridfm_trustlayer.io.embeddings import validate_pooling
 
-# `n_eff_target: auto` selects the target by cross-validation on the calibration
-# data (see gridfm_trustlayer.conformal.tuning); options live under `tuning:`.
+# `n_eff_target: auto` (with `bandwidth: n_eff`) and `k_nn: auto` (with
+# `bandwidth: knn`) select the bandwidth parameter by cross-validation on the
+# calibration data (see gridfm_trustlayer.conformal.tuning); options live under
+# `tuning:`.
 N_EFF_TARGET_AUTO = "auto"
+K_NN_AUTO = "auto"
 
 _ALLOWED_TOP_LEVEL_KEYS = {
     "version",
@@ -34,6 +40,7 @@ _ALLOWED_TOP_LEVEL_KEYS = {
     "bandwidth",
     "n_eff_target",
     "distance",
+    "kernel_shape",
     "embedding_pooling",
     "variables",
     "tuning",
@@ -60,6 +67,7 @@ _ALLOWED_COMMAND_OVERRIDE_KEYS = {
     "bandwidth",
     "n_eff_target",
     "distance",
+    "kernel_shape",
     "embedding_pooling",
     "variables",
     "output",
@@ -242,6 +250,7 @@ def resolve_command_config(
         "bandwidth",
         "n_eff_target",
         "distance",
+        "kernel_shape",
         "embedding_pooling",
         "variables",
         "tuning",
@@ -289,6 +298,7 @@ def resolve_command_config(
         "bandwidth",
         "n_eff_target",
         "distance",
+        "kernel_shape",
         "embedding_pooling",
         "variables",
         "output",
@@ -319,21 +329,56 @@ def validate_command_config(command_name: str, config: dict[str, Any]) -> None:
     strat = validate_strat(config.get("strat"))
     if config.get("sparse_strata") is not None:
         validate_sparse_strata(str(config.get("sparse_strata")))
-    validate_k_nn(config.get("k_nn"))
+    k_nn = validate_k_nn(config.get("k_nn"))
     validate_n_eff_min(config.get("n_eff_min"))
     validate_distance(config.get("distance"))
     bandwidth = validate_bandwidth(config.get("bandwidth"))
+    kernel_shape = validate_kernel_shape(config.get("kernel_shape"))
     n_eff_target = validate_n_eff_target(config.get("n_eff_target"))
     n_eff_min = config.get("n_eff_min")
-    if n_eff_target == N_EFF_TARGET_AUTO:
-        if cp_type != "kernel" or bandwidth != "n_eff":
+    if kernel_shape == KERNEL_SHAPE_BOX and bandwidth != "knn":
+        raise ValueError(
+            "kernel_shape: box requires bandwidth: knn: the effective sample size of "
+            "a box is its number of neighbours, so set k_nn instead of n_eff_target.",
+        )
+    if (
+        kernel_shape == KERNEL_SHAPE_BOX
+        and isinstance(k_nn, int)
+        and n_eff_min is not None
+        and k_nn < float(n_eff_min)
+    ):
+        raise ValueError(
+            f"k_nn ({k_nn}) is below n_eff_min ({n_eff_min}): with kernel_shape: box "
+            "the effective sample size is k_nn, so every scenario would fall back to "
+            "the stratum quantile.",
+        )
+    if n_eff_target == N_EFF_TARGET_AUTO and k_nn == K_NN_AUTO:
+        raise ValueError(
+            "n_eff_target: auto and k_nn: auto cannot both be set: the first tunes "
+            "bandwidth: n_eff, the second bandwidth: knn.",
+        )
+    if n_eff_target == N_EFF_TARGET_AUTO or k_nn == K_NN_AUTO:
+        rule, key = ("n_eff", "n_eff_target") if k_nn != K_NN_AUTO else ("knn", "k_nn")
+        if cp_type != "kernel" or bandwidth != rule:
             raise ValueError(
-                "n_eff_target: auto tunes the kernel bandwidth, so it requires "
-                "cp_type: kernel and bandwidth: n_eff.",
+                f"{key}: auto tunes the kernel bandwidth, so it requires "
+                f"cp_type: kernel and bandwidth: {rule}.",
             )
         options = TuningOptions.from_config(config.get("tuning"))
-        if n_eff_min is not None and options.smallest_n_eff_target() < float(n_eff_min):
-            where = "n_eff_range" if options.search == "random" else "grid"
+        options.check_bandwidth(bandwidth)
+        smallest = options.smallest_parameter(bandwidth)
+        # A Gaussian kernel set by k_nn weighs more than k_nn scenarios; a box
+        # weighs exactly k_nn, and an n_eff target its value.
+        too_small = rule == "n_eff" or KERNEL_SHAPE_BOX in (
+            options.kernel_shapes or (kernel_shape,)
+        )
+        if too_small and n_eff_min is not None and smallest < float(n_eff_min):
+            where = {
+                ("n_eff", "grid"): "grid",
+                ("n_eff", "random"): "n_eff_range",
+                ("knn", "grid"): "k_grid",
+                ("knn", "random"): "k_range",
+            }[(rule, options.search)]
             raise ValueError(
                 f"tuning.{where} contains values below n_eff_min ({n_eff_min}); those "
                 "candidates would fall back to the stratum quantile everywhere.",
@@ -342,8 +387,9 @@ def validate_command_config(command_name: str, config: dict[str, Any]) -> None:
         # Only compute tunes; the other commands ignore the block, so that
         # `commands.compute.n_eff_target: auto` works next to a top-level tuning.
         raise ValueError(
-            "The tuning block only applies with n_eff_target: auto (and cp_type: kernel, "
-            "bandwidth: n_eff). Set n_eff_target: auto to tune, or remove tuning.",
+            "The tuning block only applies with n_eff_target: auto (cp_type: kernel, "
+            "bandwidth: n_eff) or k_nn: auto (cp_type: kernel, bandwidth: knn). Set "
+            "one of them to auto to tune, or remove tuning.",
         )
     elif (
         bandwidth == "n_eff"
@@ -494,17 +540,31 @@ def validate_alpha(value: Any) -> float | None:
     return normalized
 
 
-def validate_k_nn(value: Any) -> int | None:
-    """Validate the kernel nearest-neighbour count used to set the bandwidth."""
+def validate_k_nn(value: Any) -> int | str | None:
+    """Validate `k_nn`: an integer >= 1, `"auto"` (tuned by cross-validation), or None."""
 
     if value is None:
         return None
+    if isinstance(value, str) and value.strip().lower() == K_NN_AUTO:
+        return K_NN_AUTO
     try:
         normalized = int(value)
     except (TypeError, ValueError) as exc:
-        raise ValueError("k_nn must be an integer when provided.") from exc
+        raise ValueError("k_nn must be an integer or 'auto' when provided.") from exc
     if normalized < 1:
         raise ValueError(f"k_nn must be >= 1; got {value!r}.")
+    return normalized
+
+
+def validate_kernel_shape(value: str | None) -> str:
+    """Validate the kernel shape; unset means the default, `gaussian`."""
+
+    normalized = DEFAULT_KERNEL_SHAPE if value is None else str(value).strip().lower()
+    if normalized not in SUPPORTED_KERNEL_SHAPES:
+        supported = ", ".join(repr(name) for name in SUPPORTED_KERNEL_SHAPES)
+        raise ValueError(
+            f"Unsupported kernel_shape: {value!r}. Supported values: {supported}.",
+        )
     return normalized
 
 

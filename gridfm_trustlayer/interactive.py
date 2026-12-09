@@ -32,13 +32,16 @@ from gridfm_trustlayer.conformal.kernel import (
     DEFAULT_K_NN,
     DEFAULT_N_EFF_MIN,
     DEFAULT_N_EFF_TARGET,
+    KERNEL_SHAPE_BOX,
     SUPPORTED_BANDWIDTHS,
     SUPPORTED_DISTANCES,
+    SUPPORTED_KERNEL_SHAPES,
 )
 from gridfm_trustlayer.conformal.tuning import (
     DEFAULT_TUNING_BUDGET,
     DEFAULT_TUNING_FOLDS,
     DEFAULT_TUNING_GRID,
+    DEFAULT_TUNING_K_GRID,
     TuningOptions,
 )
 from gridfm_trustlayer.io.embeddings import DEFAULT_POOLING, POOLING_REGISTRY
@@ -80,6 +83,8 @@ def build_config(
     n_eff_min: float = DEFAULT_N_EFF_MIN,
     tune_n_eff_target: bool = False,
     tuning: Mapping[str, Any] | None = None,
+    kernel_shape: str = "gaussian",
+    tune_k_nn: bool = False,
     screen_bounds: Mapping[str, Mapping[str, float]] | None = None,
     apply: Mapping[str, str | None] | None = None,
     output_dir: str = "trustlayer_outputs",
@@ -94,7 +99,13 @@ def build_config(
     ``n_eff_target: auto`` and a ``tuning:`` block, so ``compute`` chooses the target
     by cross-validation on the calibration set; ``tuning`` overrides its defaults
     (``folds``, ``grid``, ``distances``, ``search``, ``budget``, ``n_eff_range``,
-    ``group_by``, ``seed``, ``coverage_tolerance``).
+    ``group_by``, ``seed``, ``coverage_tolerance``). ``tune_k_nn=True`` (kernel with
+    ``bandwidth="knn"`` only) does the same for ``k_nn`` (``k_nn: auto``), with
+    ``k_grid`` or ``k_range`` instead of ``grid`` or ``n_eff_range``, and
+    ``kernel_shapes`` to compare the Gaussian and box kernels.
+
+    ``kernel_shape="box"`` (with ``bandwidth="knn"`` only) gives the ``k_nn`` nearest
+    calibration scenarios equal weight instead of Gaussian weights.
 
     ``screen_bounds=None`` (or bounds only for unselected variables) gives a config
     without a screening step: ``compute`` and ``calibrate`` produce the prediction
@@ -135,25 +146,18 @@ def build_config(
         config["embedding_pooling"] = embedding_pooling
         config["distance"] = distance
         config["bandwidth"] = bandwidth
-        if bandwidth == "knn":
+        if bandwidth == "knn" and kernel_shape == KERNEL_SHAPE_BOX:
+            config["kernel_shape"] = kernel_shape
+        if bandwidth == "knn" and tune_k_nn:
+            options = TuningOptions.from_config(tuning)
+            config["k_nn"] = "auto"
+            config["tuning"] = _tuning_block(options, "knn")
+        elif bandwidth == "knn":
             config["k_nn"] = int(k_nn)
         elif tune_n_eff_target:
             options = TuningOptions.from_config(tuning)
             config["n_eff_target"] = "auto"
-            block: dict[str, Any] = {"folds": options.folds, "search": options.search}
-            if options.search == "grid":
-                block["grid"] = list(options.grid)
-            else:
-                block["budget"] = options.budget
-                block["n_eff_range"] = list(options.resolved_range())
-            if options.distances:
-                block["distances"] = list(options.distances)
-            block.update(
-                group_by=options.group_by,
-                seed=options.seed,
-                coverage_tolerance=options.coverage_tolerance,
-            )
-            config["tuning"] = block
+            config["tuning"] = _tuning_block(options, "n_eff")
         else:
             # Written out even when left at the default, so the saved config is
             # explicit and keeps its meaning if the library default changes.
@@ -217,6 +221,34 @@ def build_config(
     if bounds and screened != variables:
         config["commands"] = {"screen": {"variables": screened}}
     return config
+
+
+def _tuning_block(options: TuningOptions, bandwidth: str) -> dict[str, Any]:
+    """The `tuning:` block of `n_eff_target: auto` or `k_nn: auto`, keys in order."""
+
+    knn = bandwidth == "knn"
+    block: dict[str, Any] = {"folds": options.folds, "search": options.search}
+    if options.search == "grid":
+        if knn:
+            block["k_grid"] = [int(k) for k in options.parameter_grid("knn")]
+        else:
+            block["grid"] = list(options.grid)
+    else:
+        block["budget"] = options.budget
+        if knn:
+            block["k_range"] = list(options.parameter_range("knn"))
+        else:
+            block["n_eff_range"] = list(options.resolved_range())
+    if options.distances:
+        block["distances"] = list(options.distances)
+    if knn and options.kernel_shapes:
+        block["kernel_shapes"] = list(options.kernel_shapes)
+    block.update(
+        group_by=options.group_by,
+        seed=options.seed,
+        coverage_tolerance=options.coverage_tolerance,
+    )
+    return block
 
 
 def validate_config(config: Mapping[str, Any]) -> None:
@@ -408,6 +440,13 @@ def config_builder() -> Any:
         style=style,
         layout=wide(),
     )
+    kernel_shape = w.Dropdown(
+        options=SUPPORTED_KERNEL_SHAPES,
+        value="gaussian",
+        description="Kernel shape",
+        style=style,
+        layout=wide(),
+    )
     tune = w.Checkbox(
         value=False,
         description="Tune n_eff_target by cross-validation on the calibration set",
@@ -435,9 +474,21 @@ def config_builder() -> Any:
         style=style,
         layout=wide(),
     )
+    k_grid = w.Text(
+        value=", ".join(str(value) for value in DEFAULT_TUNING_K_GRID),
+        description="Candidates",
+        style=style,
+        layout=wide(),
+    )
     tune_distance = w.Checkbox(
         value=False,
         description="Also compare distances (euclidean and cosine)",
+        indent=False,
+        layout=w.Layout(margin="0 0 0 155px"),
+    )
+    tune_shape = w.Checkbox(
+        value=False,
+        description="Also compare kernel shapes (gaussian and box)",
         indent=False,
         layout=w.Layout(margin="0 0 0 155px"),
     )
@@ -458,6 +509,12 @@ def config_builder() -> Any:
         style=style,
         layout=wide(),
     )
+    k_range = w.Text(
+        value=f"{min(DEFAULT_TUNING_K_GRID)}, {max(DEFAULT_TUNING_K_GRID)}",
+        description="k_nn range",
+        style=style,
+        layout=wide(),
+    )
     grid_row = w.VBox(
         [
             grid,
@@ -467,15 +524,36 @@ def config_builder() -> Any:
             ),
         ]
     )
+    k_grid_row = w.VBox(
+        [
+            k_grid,
+            note(
+                "k_nn values to compare (comma-separated whole numbers). A value above a "
+                "stratum's size uses every calibration scenario of that stratum."
+            ),
+        ]
+    )
     random_row = w.VBox(
         [
             budget,
             n_eff_range,
+            k_range,
             note(
-                "Evaluates this many distinct settings, drawing n_eff_target log-uniformly "
-                "from the range (low, high) and the distance at random. Use it to bound the "
-                "cost when both dimensions vary; the cost grows with the budget, not with "
-                "the size of the space."
+                "Evaluates this many distinct settings, drawing n_eff_target (or k_nn) "
+                "log-uniformly from the range (low, high) and the distance (and kernel "
+                "shape) at random. Use it to bound the cost when several dimensions vary; "
+                "the cost grows with the budget, not with the size of the space."
+            ),
+        ]
+    )
+    tune_shape_row = w.VBox(
+        [
+            tune_shape,
+            note(
+                "Adds the kernel shape (k_nn only). The box gives each of the k_nn nearest "
+                "calibration scenarios the weight of the scenario itself; the Gaussian "
+                "weighs the scenario itself more. Their coverage can differ a lot at the "
+                "same k_nn."
             ),
         ]
     )
@@ -509,12 +587,14 @@ def config_builder() -> Any:
                 "which a scenario deviates from the average one; it doubles the cost of a "
                 "grid search."
             ),
+            tune_shape_row,
             search,
             note(
                 "grid: every combination of the candidates (and distances). random: a fixed "
                 "budget of tries drawn from a range."
             ),
             grid_row,
+            k_grid_row,
             random_row,
             group_by,
             note(
@@ -534,7 +614,17 @@ def config_builder() -> Any:
         [
             k_nn,
             note(
-                "Neighbour rank that sets the bandwidth. Tune it on data disjoint from the test set."
+                "Neighbour rank that sets the bandwidth. Tune it on data disjoint from the "
+                "test set, or tick the box below to choose it by cross-validation."
+            ),
+        ]
+    )
+    shape_row = w.VBox(
+        [
+            kernel_shape,
+            note(
+                "gaussian: weights exp(-d^2/h^2). box: weight 1 for the k_nn nearest "
+                "calibration scenarios (ties included) and 0 for the others."
             ),
         ]
     )
@@ -565,6 +655,7 @@ def config_builder() -> Any:
             pooling,
             distance,
             bandwidth,
+            shape_row,
             knn_row,
             tune,
             tune_note,
@@ -659,10 +750,15 @@ def config_builder() -> Any:
         tuning_values: dict[str, Any] = {
             "folds": folds.value,
             "grid": numbers(grid.value),
+            "k_grid": numbers(k_grid.value),
             "search": search.value,
             "budget": budget.value,
             "n_eff_range": numbers(n_eff_range.value),
+            "k_range": numbers(k_range.value),
             "distances": list(SUPPORTED_DISTANCES) if tune_distance.value else None,
+            "kernel_shapes": list(SUPPORTED_KERNEL_SHAPES)
+            if tune_shape.value and bandwidth.value == "knn"
+            else None,
             "group_by": group_by.value,
             "seed": seed.value,
             "coverage_tolerance": raw_tolerance
@@ -696,6 +792,8 @@ def config_builder() -> Any:
             n_eff_target=float(raw_target) if raw_target else None,
             n_eff_min=n_eff_min.value,
             tune_n_eff_target=tune.value,
+            tune_k_nn=tune.value,
+            kernel_shape=kernel_shape.value,
             tuning=tuning_values,
             screen_bounds=bounds if screen.value else None,
             output_dir=output_dir.value,
@@ -716,14 +814,22 @@ def config_builder() -> Any:
         show(pred_bins, strat.value == "pred_bins")
         show(sparse_box, strat.value is not None)
         show(kernel_box, kernel)
-        show(knn_row, bandwidth.value == "knn")
-        n_eff_bandwidth = bandwidth.value == "n_eff"
-        show(tune, n_eff_bandwidth)
-        show(tune_note, n_eff_bandwidth)
+        knn_bandwidth = bandwidth.value == "knn"
+        n_eff_bandwidth = not knn_bandwidth
+        tune.description = (
+            f"Tune {'k_nn' if knn_bandwidth else 'n_eff_target'} by cross-validation "
+            "on the calibration set"
+        )
+        show(shape_row, knn_bandwidth)
+        show(knn_row, knn_bandwidth and not tune.value)
         show(neff_row, n_eff_bandwidth and not tune.value)
-        show(tuning_box, n_eff_bandwidth and tune.value)
-        show(grid_row, search.value == "grid")
+        show(tuning_box, tune.value)
+        show(tune_shape_row, knn_bandwidth)
+        show(grid_row, n_eff_bandwidth and search.value == "grid")
+        show(k_grid_row, knn_bandwidth and search.value == "grid")
         show(random_row, search.value == "random")
+        show(n_eff_range, n_eff_bandwidth)
+        show(k_range, knn_bandwidth)
         for fields in (cal_fields, test_fields):
             show(fields["embeddings"], kernel)
             show(fields["generator_predictions"], task.value == "OptimalPowerFlow")
@@ -848,16 +954,20 @@ def config_builder() -> Any:
         pooling,
         distance,
         bandwidth,
+        kernel_shape,
         k_nn,
         n_eff_target,
         n_eff_min,
         tune,
         folds,
         grid,
+        k_grid,
         tune_distance,
+        tune_shape,
         search,
         budget,
         n_eff_range,
+        k_range,
         group_by,
         seed,
         tolerance,

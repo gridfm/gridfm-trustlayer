@@ -92,13 +92,15 @@ Everything below is importable from the top-level package, `from gridfm_trustlay
 
 ::: gridfm_trustlayer.conformal.tuning.tune_n_eff_targets
 
+::: gridfm_trustlayer.conformal.tuning.tune_kernel_settings
+
 ::: gridfm_trustlayer.conformal.tuning.TuningOptions
     options:
       members: false
 
 ::: gridfm_trustlayer.conformal.tuning.BandwidthTuningResult
     options:
-      members: [summary, selected_fallback_share, fallback_note]
+      members: [summary, selected_fallback_share, selected_setting, fallback_note]
 
 ## Config builder
 

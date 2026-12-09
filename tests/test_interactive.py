@@ -341,10 +341,17 @@ def test_form_tuning_toggle_swaps_the_target_for_the_tuning_options(
     assert config["tuning"]["grid"] == [150.0, 300.0]
 
 
-def _shown(widgets: list[Any], description: str) -> bool:
-    """A field is shown when neither it nor any enclosing box is hidden."""
+def _shown(widgets: list[Any], description: str | Any) -> bool:
+    """A field is shown when neither it nor any enclosing box is hidden.
 
-    target = next(x for x in widgets if getattr(x, "description", None) == description)
+    `description` names the field (the first one with it), or is the widget.
+    """
+
+    target = (
+        next(x for x in widgets if getattr(x, "description", None) == description)
+        if isinstance(description, str)
+        else description
+    )
 
     def visible(node: Any) -> bool:
         if node is target:
@@ -475,3 +482,68 @@ def test_sparse_strata_is_written_only_when_not_default_and_stratified() -> None
     assert config["sparse_strata"] == "infinite"
     validate_config(config)
     assert "sparse_strata" not in _config(sparse_strata="infinite")
+
+
+def test_box_kernel_is_written_only_with_the_knn_bandwidth() -> None:
+    config = _config(cp_type="kernel", bandwidth="knn", k_nn=40, kernel_shape="box")
+    validate_config(config)
+    assert (config["kernel_shape"], config["k_nn"]) == ("box", 40)
+
+    # Options that do not apply are dropped: the box needs bandwidth knn.
+    config = _config(cp_type="kernel", bandwidth="n_eff", kernel_shape="box")
+    validate_config(config)
+    assert "kernel_shape" not in config
+    assert "kernel_shape" not in _config(cp_type="kernel", bandwidth="knn")
+
+
+@pytest.mark.parametrize(
+    ("tuning", "expected"),
+    [
+        (
+            {"k_grid": [200, 50], "kernel_shapes": ["gaussian", "box"]},
+            {"k_grid": [50, 200], "kernel_shapes": ["gaussian", "box"]},
+        ),
+        (
+            {"search": "random", "budget": 4, "k_range": [30, 600]},
+            {"budget": 4, "k_range": [30.0, 600.0]},
+        ),
+    ],
+)
+def test_k_nn_tuning_writes_auto_and_the_k_options(tuning, expected) -> None:
+    config = _config(cp_type="kernel", bandwidth="knn", tune_k_nn=True, tuning=tuning)
+    validate_config(config)
+
+    assert config["k_nn"] == "auto"
+    for key, value in expected.items():
+        assert config["tuning"][key] == value
+    assert "grid" not in config["tuning"]
+    assert "n_eff_range" not in config["tuning"]
+
+
+def test_form_tunes_k_nn_and_the_kernel_shape(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    widgets, field = _form()
+    field("Method").value = "kernel"
+    field("Bandwidth").value = "knn"
+
+    assert _shown(widgets, "Kernel shape")
+    assert _shown(widgets, "k_nn")
+    tune = field("Tune k_nn by cross-validation on the calibration set")
+    tune.value = True
+    assert not _shown(widgets, "k_nn")
+    assert _shown(widgets, "Also compare kernel shapes (gaussian and box)")
+    k_grid = field("Candidates", 1)
+    assert _shown(widgets, k_grid)
+    assert not _shown(widgets, field("Candidates", 0))  # the n_eff_target grid
+
+    field("Also compare kernel shapes (gaussian and box)").value = True
+    k_grid.value = "40, 160"
+    for index, name in enumerate(["cal", "test"]):
+        for key, value in _dataset(name, kernel=True).items():
+            field(key, index).value = value
+    field("Save config").click()
+
+    config = load_cli_config(str(tmp_path / "trust_config.yaml"))
+    assert config["k_nn"] == "auto"
+    assert config["tuning"]["k_grid"] == [40, 160]
+    assert config["tuning"]["kernel_shapes"] == ["gaussian", "box"]

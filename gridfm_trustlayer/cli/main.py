@@ -149,8 +149,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     compute_parser.add_argument(
         "--k-nn",
-        type=int,
-        help="Nearest-neighbour rank whose distance sets the kernel bandwidth (--bandwidth knn).",
+        help="Nearest-neighbour rank whose distance sets the kernel bandwidth (--bandwidth knn). Defaults to 20. 'auto' chooses it by cross-validation on the calibration data (options under 'tuning' in the config).",
+    )
+    compute_parser.add_argument(
+        "--kernel-shape",
+        help="Shape of the kernel weights: 'gaussian' (default) or 'box' (weight 1 for the k_nn nearest calibration scenarios, 0 for the others; needs --bandwidth knn).",
     )
     compute_parser.add_argument(
         "--n-eff-target",

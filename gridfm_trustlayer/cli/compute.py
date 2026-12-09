@@ -31,6 +31,7 @@ from gridfm_trustlayer.cli.common import (
     _with_scenario_columns,
 )
 from gridfm_trustlayer.cli.config import (
+    K_NN_AUTO,
     N_EFF_TARGET_AUTO,
     coalesce_option,
     load_cli_config,
@@ -41,6 +42,7 @@ from gridfm_trustlayer.cli.config import (
     validate_cp_type,
     validate_distance,
     validate_k_nn,
+    validate_kernel_shape,
     validate_n_eff_min,
     validate_n_eff_target,
     validate_pred_n_bins,
@@ -57,12 +59,13 @@ from gridfm_trustlayer.conformal.kernel import (
     DEFAULT_DISTANCE,
     DEFAULT_K_NN,
     DEFAULT_N_EFF_MIN,
+    KERNEL_SHAPE_BOX,
     KernelIntervalCalibrator,
 )
 from gridfm_trustlayer.conformal.tuning import (
     BandwidthTuningResult,
     TuningOptions,
-    _tune_n_eff_targets,
+    _tune_kernel_settings,
 )
 from gridfm_trustlayer.io import (
     load_ground_truth,
@@ -120,13 +123,19 @@ def _run_compute(args: argparse.Namespace) -> None:
         coalesce_option(args.embedding_pooling, config, "embedding_pooling")
         or DEFAULT_POOLING
     )
-    k_nn = validate_k_nn(coalesce_option(args.k_nn, config, "k_nn")) or DEFAULT_K_NN
+    k_nn_option = validate_k_nn(coalesce_option(args.k_nn, config, "k_nn"))
+    k_nn = k_nn_option if isinstance(k_nn_option, int) else DEFAULT_K_NN
     distance = validate_distance(
         coalesce_option(args.distance, config, "distance") or DEFAULT_DISTANCE
     )
     bandwidth = validate_bandwidth(
         coalesce_option(args.bandwidth, config, "bandwidth") or DEFAULT_BANDWIDTH
     )
+    kernel_shape = validate_kernel_shape(
+        coalesce_option(args.kernel_shape, config, "kernel_shape")
+    )
+    if kernel_shape == KERNEL_SHAPE_BOX and bandwidth != "knn":
+        raise ValueError("kernel_shape box requires bandwidth knn.")
     n_eff_target = validate_n_eff_target(
         coalesce_option(args.n_eff_target, config, "n_eff_target")
     )
@@ -134,15 +143,22 @@ def _run_compute(args: argparse.Namespace) -> None:
         validate_n_eff_min(coalesce_option(args.n_eff_min, config, "n_eff_min"))
         or DEFAULT_N_EFF_MIN
     )
+    if n_eff_target == N_EFF_TARGET_AUTO and k_nn_option == K_NN_AUTO:
+        raise ValueError("n_eff_target auto and k_nn auto cannot both be set.")
     tuning_options = (
         TuningOptions.from_config(config.get("tuning"))
-        if n_eff_target == N_EFF_TARGET_AUTO
+        if n_eff_target == N_EFF_TARGET_AUTO or k_nn_option == K_NN_AUTO
         else None
     )
-    if tuning_options is not None and (cp_type != "kernel" or bandwidth != "n_eff"):
-        raise ValueError(
-            "n_eff_target auto requires cp_type kernel and bandwidth n_eff."
+    if tuning_options is not None:
+        rule, key = (
+            ("knn", "k_nn") if k_nn_option == K_NN_AUTO else ("n_eff", "n_eff_target")
         )
+        if cp_type != "kernel" or bandwidth != rule:
+            raise ValueError(
+                f"{key} auto requires cp_type kernel and bandwidth {rule}."
+            )
+        tuning_options.check_bandwidth(bandwidth)
     fixed_n_eff_target = n_eff_target if isinstance(n_eff_target, float) else None
     predictions_path = coalesce_option(
         args.predictions, config, "predictions", required=True
@@ -250,12 +266,14 @@ def _run_compute(args: argparse.Namespace) -> None:
         # Cross-validated on the calibration data only; the test set is untouched.
         # The families share their folds and the kernel work.
         first_predictions = next(iter(families.values()))[0]
-        tuning_results = _tune_n_eff_targets(
+        tuning_results = _tune_kernel_settings(
             {
                 target_kind: (predictions, ground_truth, variable_groups[target_kind])
                 for target_kind, (predictions, ground_truth, _) in families.items()
             },
             alpha=alpha,
+            bandwidth=bandwidth,
+            kernel_shape=kernel_shape,
             strat=strat,
             embedding_pooling=embedding_pooling,
             distance=distance,
@@ -278,9 +296,16 @@ def _run_compute(args: argparse.Namespace) -> None:
             assert calibration_predictions.scenario_embeddings is not None
             family_n_eff_target = fixed_n_eff_target
             family_distance = distance
+            family_k_nn = k_nn
+            family_kernel_shape = kernel_shape
             if target_kind in tuning_results:
-                family_n_eff_target = tuning_results[target_kind].selected_n_eff_target
-                family_distance = tuning_results[target_kind].selected_distance
+                result = tuning_results[target_kind]
+                family_distance = result.selected_distance
+                family_kernel_shape = result.selected_kernel_shape
+                if result.selected_k_nn is not None:
+                    family_k_nn = result.selected_k_nn
+                else:
+                    family_n_eff_target = result.selected_n_eff_target
             calibrator = KernelIntervalCalibrator.fit(
                 calibration_predictions,
                 calibration_ground_truth,
@@ -289,7 +314,7 @@ def _run_compute(args: argparse.Namespace) -> None:
                 strat=strat,
                 embeddings=calibration_predictions.scenario_embeddings,
                 embedding_pooling=embedding_pooling,
-                k_nn=k_nn,
+                k_nn=family_k_nn,
                 n_eff_min=n_eff_min,
                 bandwidth=bandwidth,
                 n_eff_target=family_n_eff_target,
@@ -297,6 +322,7 @@ def _run_compute(args: argparse.Namespace) -> None:
                 system_load_n_bins=system_load_n_bins,
                 system_load_bin_edges=system_load_bin_edges,
                 sparse_strata=sparse_strata,
+                kernel_shape=family_kernel_shape,
             )
         else:
             calibrator = NaiveIntervalCalibrator.fit(
@@ -516,7 +542,7 @@ def _report_sparse_strata(
 
 
 def _load_tuning_groups(pf_node_path: str, group_by: str) -> pd.Series | None:
-    """Fold groups per scenario for `n_eff_target: auto`, or None for scenario-level folds.
+    """Fold groups per scenario for the tuning (`auto`), or None for scenario-level folds.
 
     Datakit writes `load_scenario_idx`: scenarios generated from the same load
     profile (different topologies) share it. Keeping them in one fold prevents
@@ -551,13 +577,20 @@ def _write_tuning_reports(
         [result.details.assign(target=kind) for kind, result in results.items()],
         ignore_index=True,
     )
+    # The columns added for k_nn and the kernel shape go last, after `target`,
+    # so that `n_eff_target: auto` reports keep their earlier layout.
+    added = ["bandwidth", "k_nn", "kernel_shape"]
+    candidates, details = (
+        table[[c for c in table.columns if c not in added] + added]
+        for table in (candidates, details)
+    )
     summary_path = stem.with_name(f"{stem.stem}_kernel_tuning.csv")
     details_path = stem.with_name(f"{stem.stem}_kernel_tuning_details.csv")
     candidates.to_csv(summary_path, index=False)
     details.to_csv(details_path, index=False)
     for kind, result in results.items():
         print(
-            f"kernel tuning ({kind}): n_eff_target = {result.selected_n_eff_target:g}, "
+            f"kernel tuning ({kind}): {result.selected_setting}, "
             f"distance = {result.selected_distance} ({result.reason}; "
             f"{len(result.candidates)} candidates, {result.options.search} search, "
             f"{result.options.folds} {'grouped ' if result.grouped else ''}folds). "
