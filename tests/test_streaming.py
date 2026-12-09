@@ -217,6 +217,25 @@ METHODS = {
         "n_eff_target: 8",
         "n_eff_min: 2",
     ],
+    "kernel_box": [
+        "cp_type: kernel",
+        "strat: n_outages",
+        "bandwidth: knn",
+        "kernel_shape: box",
+        "k_nn: 8",
+        "n_eff_min: 2",
+    ],
+    "kernel_k_nn_auto": [
+        "cp_type: kernel",
+        "strat: n_outages",
+        "bandwidth: knn",
+        "k_nn: auto",
+        "n_eff_min: 2",
+        "tuning:",
+        "  folds: 3",
+        "  k_grid: [4, 8, 16]",
+        "  kernel_shapes: [gaussian, box]",
+    ],
 }
 
 

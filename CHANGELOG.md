@@ -5,6 +5,17 @@ All notable changes to this project are documented here. The format follows
 [semantic versioning](https://semver.org/). Before 1.0, minor versions may
 include breaking changes; they are listed under **Changed**.
 
+## [Unreleased]
+
+A second kernel shape and the cross-validated choice of `k_nn`. Existing results do not change: Gaussian bounds, diagnostics, artifacts and the choice of `n_eff_target: auto` are identical to 0.2.0; the tuning reports gain three columns at the end.
+
+### Added
+- **`kernel_shape: box`** (`--kernel-shape`, `KernelIntervalCalibrator.fit(kernel_shape=...)`): equal weights for the `k_nn` nearest calibration scenarios of the stratum, ties included, and none for the others, instead of Gaussian weights. It requires `bandwidth: knn`; its `n_eff` is the number of neighbours. The box gives each neighbour the weight of the test scenario itself, while the Gaussian weighs the test scenario more than any of them, so at the same effective sample size their coverage can differ, depending on the data. Neither has a finite-sample guarantee: compare them with `k_nn: auto` below. A box over a whole stratum gives exactly the `element` bounds. The shape is stored in the artifact; artifacts without it load as Gaussian.
+- **`k_nn: auto`** (with `bandwidth: knn`; `--k-nn auto`): chooses `k_nn` by the same cross-validation on the calibration set as `n_eff_target: auto`, over `tuning.k_grid` (default 50 to 1600) or, with `search: random`, `tuning.k_range`. `tuning.kernel_shapes: [gaussian, box]` also chooses the shape, as `tuning.distances` chooses the distance. If no candidate reaches the coverage target, the kernel becomes a box over the largest calibration stratum, i.e. the `element` method, and the report says so.
+- `tune_kernel_settings`: the general form of `tune_n_eff_targets`, for `bandwidth="n_eff"` or `"knn"`; its results give `selected_k_nn` and `selected_kernel_shape` too. `TrustLayer.fit` takes `bandwidth`, `k_nn` (a number or `"auto"`) and `kernel_shape`.
+- The tuning reports (`*_kernel_tuning.csv`, `*_kernel_tuning_details.csv`, `BandwidthTuningResult.candidates`) end with three columns, `bandwidth`, `k_nn` and `kernel_shape`; the earlier columns and their values are unchanged, and `n_eff_target` is empty for `k_nn: auto`.
+- The config builder offers the kernel shape and `k_nn: auto`.
+
 ## [0.2.0] - 2026-11-16
 
 Faster `cp_type: kernel`, with the same results: bounds, statuses, coverage reports and tuning tables are identical to 0.1.1 except where noted under **Fixed**. And a path for models outside GridFM: a guide, a table loader, input checks, one object to fit, apply and save the bounds of buses and lines, results as tables, coverage and screening reports, and an example notebook.

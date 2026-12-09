@@ -76,6 +76,30 @@ def weighted_conformal_offsets(
     return lower, upper, reached
 
 
+def box_kernel_weights(distances: np.ndarray, k: int) -> np.ndarray:
+    """Box-kernel weights: 1 for the `k` nearest calibration scenarios, ties included.
+
+    Written out row by row with a full sort: the `k`-th smallest distance of
+    each row (every calibration scenario when `k` exceeds their number) is the
+    bandwidth, and a calibration scenario weighs 1 when its distance is at most
+    that bandwidth, 0 otherwise.
+
+    Args:
+        distances: `(n_test, n_calibration)` squared distances.
+        k: Number of neighbours.
+
+    Returns:
+        `(n_test, n_calibration)` float32 weights in {0, 1}.
+    """
+
+    weights = np.zeros(distances.shape, dtype=np.float32)
+    rank = min(k, distances.shape[1])
+    for row, row_distances in enumerate(np.asarray(distances)):
+        bandwidth = np.sort(row_distances)[rank - 1]
+        weights[row] = row_distances <= bandwidth
+    return weights
+
+
 def pooled_embeddings_frame_reference(
     path: str, pooling: str, scenario_ids: np.ndarray | None = None
 ) -> tuple[np.ndarray, np.ndarray]:

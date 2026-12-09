@@ -37,7 +37,7 @@ For each test scenario, at `calibrate` time:
 
 1. **Represent.** The per-bus embeddings are pooled into one vector per scenario and standardized with the mean and spread of the calibration set.
 2. **Compare.** Its distance to every calibration scenario in the same stratum is computed.
-3. **Weight.** Each calibration scenario gets a weight $u_j = \exp(-d_j^2/h^2)$: close to 1 for near scenarios, close to 0 for distant ones. The **bandwidth** $h^2$ sets what counts as near.
+3. **Weight.** Each calibration scenario gets a weight $u_j = \exp(-d_j^2/h^2)$: close to 1 for near scenarios, close to 0 for distant ones. The **bandwidth** $h^2$ sets what counts as near. With `kernel_shape: box`, the weight is instead 1 within the bandwidth and 0 outside it ([below](#the-kernel-shape)).
 4. **Bound.** For every bus or line, the bound is the weighted quantile of the calibration residuals, with an extra point mass for the unseen test residual that keeps the estimate conservative.
 
 `compute` only stores what these steps need: the standardized calibration embeddings, all calibration residuals, and fallback quantiles per stratum. That is why kernel artifacts are much larger than element artifacts.
@@ -69,8 +69,24 @@ i.e. the bound behaves as if it were estimated from `n_eff_target` equally weigh
 
 The bandwidth is the squared distance to the `k_nn`-th nearest calibration scenario in the stratum (default `k_nn: 20`). It adapts to local density, but the same `k_nn` localizes very differently depending on the embedding width: distances concentrate as the dimension grows, so in a wide embedding `k_nn: 20` can already give nearly uniform weights. Prefer `n_eff` unless you have a reason to fix the neighbour count.
 
+### The kernel shape
+
+`kernel_shape` sets how the distance turns into a weight:
+
+- `gaussian` (default): $u_j = \exp(-d_j^2/h^2)$, with either bandwidth mode.
+- `box`: $u_j = 1$ for the calibration scenarios within the bandwidth, the `k_nn` nearest in the stratum (all of them when several sit at the `k_nn`-th distance), and $u_j = 0$ for the others. It requires `bandwidth: knn`: the effective sample size of a box is exactly its number of neighbours, so an `n_eff_target` would be a `k_nn` under another name.
+
+```yaml
+cp_type: kernel
+bandwidth: knn
+kernel_shape: box
+k_nn: 400
+```
+
+The two shapes differ in the weight of the test scenario itself, which is always 1 (the point mass of step 4). The box gives each of its neighbours that same weight; the Gaussian gives every calibration scenario less, except an exact duplicate of the test scenario. At the same effective sample size, the two can therefore cover quite differently, depending on the data. Neither has a finite-sample guarantee, so compare them on the calibration set, with `k_nn: auto` and `tuning.kernel_shapes` ([below](#choosing-k_nn-and-the-kernel-shape)). A box over a whole stratum (`k_nn` at least the stratum size) gives exactly the `element` bounds. With the box, `n_eff_min` must not exceed `k_nn`, since `n_eff` is `k_nn` (or more, with ties).
+
 !!! warning "Do not tune on the test set"
-    `n_eff_target` and `k_nn` are hyperparameters. Choosing them by looking at coverage or width on the test set makes the reported coverage optimistic. Choose them on the calibration set, which `n_eff_target: auto` does for you.
+    `n_eff_target`, `k_nn` and the kernel shape are hyperparameters. Choosing them by looking at coverage or width on the test set makes the reported coverage optimistic. Choose them on the calibration set, which `n_eff_target: auto` and `k_nn: auto` do for you.
 
 ## Choosing the bandwidth automatically
 
@@ -123,6 +139,28 @@ tuning:
 **Cost.** Each fold is fitted once per distance, on $(K-1)/K$ of the calibration data, and its held-out scenarios are evaluated for every target of that distance in one pass: the distances are computed once per fold, and each target's bandwidths once for the voltage and line-loading families together. What remains per candidate is the weighted quantiles, so the cost grows with the number of candidates, of calibration scenarios and of buses or lines. On a 12-core laptop, the default grid takes about 5 seconds for 20,000 IEEE-118 calibration scenarios stratified by outages, with voltages and line loading (1.7 GB peak memory).
 
 The work runs in threads of one process, every CPU by default; `n_jobs` (or `--n-jobs`) sets their number. The choice is the same whatever the number.
+
+### Choosing `k_nn` and the kernel shape
+
+With `bandwidth: knn`, `k_nn: auto` chooses the number of neighbours the same way, and `tuning.kernel_shapes` adds the shape as a dimension of the search:
+
+```yaml
+cp_type: kernel
+bandwidth: knn
+k_nn: auto
+kernel_shape: gaussian             # the shape kept when kernel_shapes is not given
+tuning:
+  k_grid: [50, 100, 200, 400, 800, 1600]   # the default
+  kernel_shapes: [gaussian, box]           # also choose the shape
+```
+
+- The candidates are `k_grid` (whole numbers) for `search: grid`, or `budget` draws from `k_range`, log-uniform and rounded, for `search: random`. `grid` and `n_eff_range` hold `n_eff_target` values and are refused with `k_nn: auto`, as `k_grid`, `k_range` and the box shape are with `n_eff_target: auto`. The two `auto` cannot be combined.
+- A `k_nn` larger than a stratum uses every calibration scenario of that stratum, as in a fit.
+- The selection rule is the same. Widths are relative to the candidate with the largest `k_nn` (with the config's shape and distance on a tie), and a tie in width goes to the larger `k_nn`.
+- If no candidate is eligible, the kernel becomes a box with `k_nn` equal to the largest calibration stratum, which reproduces `element`, even when only the Gaussian shape was tried. The reason then reads `no candidate met the coverage target: uniform weights (box kernel with k_nn = the largest calibration stratum, equivalent to element)`, and the report ends with that setting as its selected row.
+- With the box, every candidate `k_nn` must be at least `n_eff_min`.
+
+The printed line names the chosen `k_nn` and shape, e.g. `kernel tuning (volt): k_nn = 400, kernel_shape = gaussian, distance = euclidean (...)`. The reports have three more columns, `bandwidth`, `k_nn` and `kernel_shape`, after the earlier ones; `n_eff_target` is empty there. The tuning of `n_eff_target: auto` writes the same three columns, and its results are unchanged. From Python, `tune_kernel_settings` (or `TrustLayer.fit(..., bandwidth="knn", k_nn="auto")`) does the same.
 
 All options are listed in the [configuration reference](../reference/configuration.md#tuning).
 

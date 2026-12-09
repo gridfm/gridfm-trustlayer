@@ -77,6 +77,7 @@ Characteristics:
 - one scenario representation `z(x)` per scenario, pooled from a per-entity embeddings parquet
 - a choice of Euclidean or cosine distance over those representations
 - an adaptive bandwidth, selected either from the `k_nn`-th nearest-neighbour distance or by solving for a target effective sample size
+- a kernel shape: Gaussian weights, or a box of equal weights over the `k_nn` nearest calibration scenarios
 - a fallback to the stratum-wide quantile when the effective sample size drops below `n_eff_min`
 - composes with `n_outages`, `outage_type`, and `system_load_bin` stratification; incompatible with `pred_bins`
 
@@ -122,6 +123,14 @@ $$
 u_j = \exp(-d_j^2 / h^2).
 $$
 
+With `kernel_shape: box`, they are instead
+
+$$
+u_j = \mathbb{1}\{d_j^2 \le h^2\},
+$$
+
+which, with the `knn` bandwidth below, gives weight 1 to the $k_{\mathrm{nn}}$ nearest calibration scenarios of the stratum (more when several sit at the $k_{\mathrm{nn}}$-th distance) and 0 to the others: the classical $k$-nearest-neighbour localization. The box requires `bandwidth: knn`, because its effective sample size is its number of neighbours, so a target $n_{\mathrm{eff}}$ would be a $k_{\mathrm{nn}}$ under another name. The two shapes differ in how the unseen test residual, a point mass of weight 1 (see the weighted quantile below), compares with the calibration weights: the box gives each neighbour that same weight, while the Gaussian gives every calibration scenario less, except one at distance zero. At the same effective sample size their coverage can therefore differ, in a direction that depends on the data. Neither shape has a finite-sample guarantee, which is why the shape can be chosen by cross-validation with $k_{\mathrm{nn}}$. A box over the whole stratum gives every calibration scenario weight 1 and reproduces `cp_type: element` exactly.
+
 ### Bandwidth selection
 
 Two modes are implemented. Both produce a per-test-point $h^2$; everything downstream is identical.
@@ -148,7 +157,7 @@ This parameterization is invariant to embedding width and stratum size. The defa
 
 Both remain hyperparameters. Selecting either by inspecting calibrated results on the set you intend to report on breaks the coverage guarantee; a disjoint tuning partition is required.
 
-### Cross-validated choice of $n^{\mathrm{target}}_{\mathrm{eff}}$
+### Cross-validated choice of $n^{\mathrm{target}}_{\mathrm{eff}}$ or $k_{\mathrm{nn}}$
 
 With `n_eff_target: auto`, the target is chosen by $K$-fold cross-validation inside the calibration dataset, so no data beyond it is needed and the test set stays untouched. For each candidate $c$ and fold $f$, the kernel is fitted on the other folds and applied to fold $f$. This gives the cross-validated coverage $\widehat{\mathrm{cov}}_g(c)$ in every stratum $g$ (and overall) and the mean interval width $\bar{w}(c)$. A candidate is eligible if
 
@@ -158,7 +167,9 @@ $$
 
 with $n_g$ the number of calibration scenarios behind the estimate (the default tolerance; a fixed tolerance can be set instead). Among eligible candidates the narrowest, relative to the largest candidate, is chosen. If none is eligible, the weights are made uniform within each stratum, which reproduces `cp_type: element`.
 
-Optionally, the distance (Euclidean or cosine) is chosen in the same way, as a second dimension, over a full grid or a random sample of a fixed budget. Folds keep scenarios that share a load profile together (datakit's `load_scenario_idx`). Near-duplicate scenarios split across folds would otherwise make localization look better than it is on new data. Because $n_{\mathrm{eff}}$ is an absolute effective sample size, a target chosen on folds holding $(K-1)/K$ of the data carries over to the final fit on all of it. The result is an empirical, not a formal, coverage check. Options and outputs are described in [Kernel-weighted calibration](user-guide/kernel.md#choosing-the-bandwidth-automatically).
+With `k_nn: auto` (and `bandwidth: knn`), $k_{\mathrm{nn}}$ is chosen the same way, from a grid or a range of whole numbers; when no candidate is eligible, the kernel becomes a box over the largest stratum, which again reproduces `cp_type: element`. A $k_{\mathrm{nn}}$ larger than a stratum uses all of its calibration scenarios.
+
+Optionally, the distance (Euclidean or cosine) and, with `k_nn: auto`, the kernel shape (Gaussian or box) are chosen in the same way, as further dimensions, over a full grid or a random sample of a fixed budget; widths are then compared relative to the candidate with the largest $n^{\mathrm{target}}_{\mathrm{eff}}$ or $k_{\mathrm{nn}}$. Folds keep scenarios that share a load profile together (datakit's `load_scenario_idx`). Near-duplicate scenarios split across folds would otherwise make localization look better than it is on new data. Because $n_{\mathrm{eff}}$ is an absolute effective sample size (and $k_{\mathrm{nn}}$ an absolute number of neighbours), a value chosen on folds holding $(K-1)/K$ of the data carries over to the final fit on all of it. The result is an empirical, not a formal, coverage check. Options and outputs are described in [Kernel-weighted calibration](user-guide/kernel.md#choosing-the-bandwidth-automatically).
 
 ### Effective sample size and fallback
 

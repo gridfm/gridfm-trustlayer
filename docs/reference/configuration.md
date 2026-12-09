@@ -19,6 +19,7 @@ embedding_pooling: mean
 distance: euclidean
 bandwidth: n_eff
 n_eff_target: 600           # or auto, with an optional tuning: block
+# kernel_shape: gaussian    # or box, with bandwidth: knn
 n_eff_min: 5
 
 # Screening limits (screen only)
@@ -71,7 +72,7 @@ For each command, a value is taken from the first of these that sets it:
 | `pred_n_bins` | int | – | Number of percentile bins of the predicted values, per variable. Required with `strat: pred_bins`. |
 | `sparse_strata` | str | `pooled` | With `strat`: the bounds of a bus or line in a stratum with fewer than $\lceil 2/\alpha \rceil - 1$ valid calibration samples, or in a stratum absent from the calibration data. `pooled` uses the element's quantile over all calibration scenarios: finite, but without a guarantee within that stratum. `infinite` keeps the per-stratum guarantee with infinite bounds. See [Sparse strata](../user-guide/choosing-a-setup.md#sparse-strata-sparse_strata). |
 | `save_figures` | bool | `true` | `false` makes `calibrate` and `screen` skip their figures, like `--no-figures`. |
-| `n_jobs` | int | – | Threads of the cross-validated bandwidth choice (`n_eff_target: auto`), every CPU by default; `-1` uses every CPU, `1` one thread. When set, blocks of scenarios are also processed in that many processes by every command, which is off by default: on IEEE-118 it made runs slower and larger, as reading parquet dominates. Each process holds its own copy of the data it works on and uses its share of the CPUs. Same as `--n-jobs`. |
+| `n_jobs` | int | – | Threads of the cross-validated bandwidth choice (`n_eff_target: auto` or `k_nn: auto`), every CPU by default; `-1` uses every CPU, `1` one thread. When set, blocks of scenarios are also processed in that many processes by every command, which is off by default: on IEEE-118 it made runs slower and larger, as reading parquet dominates. Each process holds its own copy of the data it works on and uses its share of the CPUs. Same as `--n-jobs`. |
 
 The stratifications in detail:
 
@@ -90,22 +91,26 @@ Used only with `cp_type: kernel`; see [Kernel-weighted calibration](../user-guid
 | `distance` | str | `euclidean` | `euclidean` or `cosine`, on the standardized scenario vectors. |
 | `bandwidth` | str | `n_eff` | `n_eff`: solve the bandwidth for a target effective sample size. `knn`: distance to the `k_nn`-th nearest calibration scenario. |
 | `n_eff_target` | number or `auto` | `600` | Target effective sample size for `bandwidth: n_eff`, at least `n_eff_min`. `auto` chooses it by cross-validation on the calibration set (see [`tuning`](#tuning)). |
-| `k_nn` | int | `20` | Neighbour rank for `bandwidth: knn`. |
+| `k_nn` | int or `auto` | `20` | Neighbour rank for `bandwidth: knn`; a value above a stratum's size uses all of its calibration scenarios. `auto` chooses it by cross-validation on the calibration set (see [`tuning`](#tuning)); not together with `n_eff_target: auto`. |
+| `kernel_shape` | str | `gaussian` | `gaussian`: weights $\exp(-d^2/h^2)$. `box`: weight 1 for the `k_nn` nearest calibration scenarios (ties included) and 0 for the others; requires `bandwidth: knn` and `k_nn` at least `n_eff_min`. See [The kernel shape](../user-guide/kernel.md#the-kernel-shape). |
 | `n_eff_min` | number | `5` | Below this effective sample size, a scenario falls back to the stratum-wide quantile. |
-| `tuning` | mapping | – | Options of `n_eff_target: auto`; rejected otherwise. |
+| `tuning` | mapping | – | Options of `n_eff_target: auto` or `k_nn: auto`; rejected otherwise. |
 
 ### `tuning`
 
-Only with `cp_type: kernel`, `bandwidth: n_eff` and `n_eff_target: auto`. All keys are optional. The procedure is described in [Kernel-weighted calibration](../user-guide/kernel.md#choosing-the-bandwidth-automatically).
+Only with `cp_type: kernel` and either `bandwidth: n_eff` with `n_eff_target: auto`, or `bandwidth: knn` with `k_nn: auto`. All keys are optional. The procedure is described in [Kernel-weighted calibration](../user-guide/kernel.md#choosing-the-bandwidth-automatically) and, for `k_nn`, in [Choosing `k_nn` and the kernel shape](../user-guide/kernel.md#choosing-k_nn-and-the-kernel-shape).
 
 | Key | Default | Description |
 | --- | --- | --- |
 | `folds` | `5` | Number of cross-validation folds within the calibration set (at least 2). |
-| `search` | `grid` | `grid`: every combination of `grid` and `distances`. `random`: `budget` settings drawn at random. |
-| `grid` | `[100, 200, 400, 600, 800, 1200]` | Candidate targets for `search: grid`; each at least `n_eff_min`. |
+| `search` | `grid` | `grid`: every combination of the grid (`grid` or `k_grid`), `distances` and `kernel_shapes`. `random`: `budget` settings drawn at random. |
+| `grid` | `[100, 200, 400, 600, 800, 1200]` | Candidate `n_eff_target` values for `search: grid` (`n_eff_target: auto` only); each at least `n_eff_min`. |
+| `k_grid` | `[50, 100, 200, 400, 800, 1600]` | Candidate `k_nn` values, whole numbers, for `search: grid` (`k_nn: auto` only); with the box shape, each at least `n_eff_min`. |
 | `distances` | the config's `distance` | List of distances to compare, e.g. `[euclidean, cosine]`. |
-| `budget` | `10` | Number of (target, distance) settings tried by `search: random`. |
-| `n_eff_range` | span of `grid` | `[low, high]` range for `search: random`; targets are drawn log-uniformly. |
+| `kernel_shapes` | the config's `kernel_shape` | List of kernel shapes to compare, e.g. `[gaussian, box]`; `box` only with `k_nn: auto`. |
+| `budget` | `10` | Number of (parameter, shape, distance) settings tried by `search: random`. |
+| `n_eff_range` | span of `grid` | `[low, high]` range of `n_eff_target` for `search: random` (`n_eff_target: auto` only); values are drawn log-uniformly. |
+| `k_range` | span of `k_grid` | `[low, high]` range of `k_nn` for `search: random` (`k_nn: auto` only); values are drawn log-uniformly and rounded. |
 | `group_by` | `auto` | Keep related scenarios in one fold. `auto` uses datakit's `load_scenario_idx` column of the calibration `pf_node` when present; `load_scenario_idx` requires it; `none` assigns scenarios at random. |
 | `seed` | `0` | Seed of the fold assignment and of the random search. |
 | `coverage_tolerance` | `auto` | How far cross-validated coverage may fall below $1-\alpha$ and still count as reaching it. `auto`: two standard errors, $2\sqrt{\alpha(1-\alpha)/n}$, per check; or a fixed number such as `0.005`. |
@@ -157,7 +162,7 @@ For `screen`, every screened variable needs bounds. `Va` has no natural limit, s
 
 ## `commands`
 
-`commands.compute`, `commands.calibrate`, `commands.screen` and `commands.apply` override shared keys for one command. Allowed keys: `task_name`, `alpha`, `cp_type`, `strat`, `system_load_n_bins`, `pred_n_bins`, `embedding_pooling`, `distance`, `bandwidth`, `n_eff_target`, `k_nn`, `n_eff_min`, `sparse_strata`, `n_jobs`, `variables`, `screen_bounds`, `save_figures`, `artifact`, `output` and a nested `outputs` mapping. Inputs cannot be overridden per command, since each command already reads its own dataset.
+`commands.compute`, `commands.calibrate`, `commands.screen` and `commands.apply` override shared keys for one command. Allowed keys: `task_name`, `alpha`, `cp_type`, `strat`, `system_load_n_bins`, `pred_n_bins`, `embedding_pooling`, `distance`, `kernel_shape`, `bandwidth`, `n_eff_target`, `k_nn`, `n_eff_min`, `sparse_strata`, `n_jobs`, `variables`, `screen_bounds`, `save_figures`, `artifact`, `output` and a nested `outputs` mapping. Inputs cannot be overridden per command, since each command already reads its own dataset.
 
 The most common use is restricting screening to the variables that have limits:
 

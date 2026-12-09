@@ -28,7 +28,7 @@ from gridfm_trustlayer.conformal.kernel import (
     _weighted_tail_offsets,
     predict_intervals_jointly,
 )
-from tests.conformal_reference import weighted_conformal_offsets
+from tests.conformal_reference import box_kernel_weights, weighted_conformal_offsets
 
 # These tests compare bounds with their definitions on small synthetic data,
 # where most scenarios fall back to the stratum quantiles; that is checked,
@@ -179,17 +179,21 @@ def _reference_predict(calibrator: KernelIntervalCalibrator, test: ChannelSet):
             calibration,
             np.einsum("ij,ij->i", calibration, calibration),
         )
-        if calibrator.bandwidth == BANDWIDTH_N_EFF:
-            target = min(calibrator.n_eff_target, float(len(bank_rows)))
-            bandwidth, _ = _solve_bandwidth_for_n_eff(distances, target)
+        if calibrator.kernel_shape == "box":
+            weights = box_kernel_weights(distances, calibrator.k_nn)
+            n_eff = weights.sum(axis=1)
         else:
-            k = min(calibrator.k_nn, len(bank_rows)) - 1
-            bandwidth = np.partition(distances, k, axis=1)[:, k]
-        bandwidth = np.maximum(bandwidth, np.float32(1e-12))
-        weights = np.exp(-distances / bandwidth[:, None]).astype(np.float32)
-        n_eff = _effective_sample_size_and_slope(
-            distances, bandwidth.astype(np.float64)
-        )[0]
+            if calibrator.bandwidth == BANDWIDTH_N_EFF:
+                target = min(calibrator.n_eff_target, float(len(bank_rows)))
+                bandwidth, _ = _solve_bandwidth_for_n_eff(distances, target)
+            else:
+                k = min(calibrator.k_nn, len(bank_rows)) - 1
+                bandwidth = np.partition(distances, k, axis=1)[:, k]
+            bandwidth = np.maximum(bandwidth, np.float32(1e-12))
+            weights = np.exp(-distances / bandwidth[:, None]).astype(np.float32)
+            n_eff = _effective_sample_size_and_slope(
+                distances, bandwidth.astype(np.float64)
+            )[0]
         degenerate = n_eff < calibrator.n_eff_min
         fallback[rows] |= degenerate
         for name in calibrator.channel_names:
@@ -215,6 +219,10 @@ def _reference_predict(calibrator: KernelIntervalCalibrator, test: ChannelSet):
         ("n_eff", {"n_eff_target": 40}, 2),
         ("n_eff", {"n_eff_target": 150}, 3),
         ("knn", {"k_nn": 15}, 3),
+        ("knn", {"k_nn": 40, "kernel_shape": "box"}, 2),
+        ("knn", {"k_nn": 150, "kernel_shape": "box"}, 3),
+        # Coarse embeddings: many calibration scenarios tie with the k-th one.
+        ("knn", {"k_nn": 40, "kernel_shape": "box", "round": 0.5}, 2),
         # Wide embedding: distances concentrate and the level is unreachable for
         # most scenarios, which the kernel now detects before any quantile work.
         ("n_eff", {"n_eff_target": 100}, 64),
@@ -239,6 +247,10 @@ def test_predict_intervals_equals_the_full_scan_definition(
     embeddings = rng.normal(size=(n_calibration + n_test, embedding_dim)).astype(
         np.float32
     )
+    options = dict(options)
+    step = options.pop("round", None)
+    if step is not None:
+        embeddings = (np.round(embeddings / step) * step).astype(np.float32)
     strata = rng.integers(0, 3, size=n_calibration + n_test)
     scale = 0.01 * (1.0 + np.abs(embeddings[:, :1]))
     predicted = {
